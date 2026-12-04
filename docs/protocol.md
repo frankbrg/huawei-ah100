@@ -28,7 +28,7 @@ The second header byte is a protocol length field; the third is the opcode. Payl
 1. The scale wakes with notification opcode `0x00`.
 2. The integration sends authentication command `0x24` for the configured user ID and waits for status opcode `0x26`.
 3. Pairing command `0x25` is sent only when the user explicitly enables it in the shared connection settings and normal authentication is rejected. It is not part of the default authentication path.
-4. After authentication, the integration configures kilograms, synchronizes the clock, and sends the configured user profile. A user-change notification (`0x20`) can trigger a profile refresh.
+4. After authentication, the integration configures kilograms, synchronizes the clock, and sends the configured user profile. It waits for the unit reply (`0x02`) before sending the clock command and for the clock reply (`0x08`) before sending the profile command. Each wait falls back to continuing after 500 ms if the scale does not reply. A user-change notification (`0x20`) can trigger a profile refresh.
 5. A valid live measurement is decoded and acknowledged with command `0x13` and payload `00`. History records are not acknowledged as live measurements.
 
 Profile confirmation is an optional shared connection setting, off by default and absent from initial setup. When enabled, wake opcode `0x00` starts a short-lived Home Assistant confirmation request. The integration waits for a valid profile claim before sending that profile's demographic details to the scale. With the option off, the existing manual active-profile selection continues to determine which profile is sent.
