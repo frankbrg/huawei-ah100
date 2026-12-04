@@ -14,6 +14,7 @@ from . import protocol
 TX_UUID = "0000faa1-0000-1000-8000-00805f9b34fb"
 RX_UUID = "0000faa2-0000-1000-8000-00805f9b34fb"
 AUTH_TIMEOUT_SECONDS = 5.0
+SETUP_REPLY_TIMEOUT_SECONDS = 0.5
 HEARTBEAT_INTERVAL_SECONDS = 2.0
 HARD_SESSION_TIMEOUT_SECONDS = 300.0
 SLEEP_GRACE_SECONDS = 1.0
@@ -165,6 +166,7 @@ class _Session:
         self._stop_at: float | None = None
         self._auth_results: asyncio.Queue[bool] = asyncio.Queue()
         self._bind_results: asyncio.Queue[bool] = asyncio.Queue()
+        self._setup_replies = {0x02: asyncio.Event(), 0x08: asyncio.Event()}
         self._measurements: asyncio.Queue[PendingMeasurement] = asyncio.Queue()
         self._wake_event = asyncio.Event()
         self._sleep_event = asyncio.Event()
@@ -270,7 +272,12 @@ class _Session:
             self._awake = False
             self._stop_at = asyncio.get_running_loop().time() + SLEEP_GRACE_SECONDS
             self._sleep_event.set()
+            # Release setup even if another wake arrives before its task resumes.
+            for reply in self._setup_replies.values():
+                reply.set()
             self._cancel_profile(self._wake_id, "sleep")
+        elif opcode in self._setup_replies:
+            self._setup_replies[opcode].set()
         elif opcode == 0x26 and self._auth_waiting == self._wake_id:
             status = bytes.fromhex(str(parsed["payload_hex"]))[:1]
             if status in (b"\x00", b"\x01"):
@@ -413,11 +420,29 @@ class _Session:
         )
         configured_clock = now.replace(microsecond=0)
         async with self._write_lock:
+            previous_reply = None
             for frame in (
                 protocol.plain_command(0x02, b"\x01", self._mac),
                 protocol.plain_command(0x08, self._clock, self._mac),
                 self._user_info_frame(),
             ):
+                if previous_reply is not None:
+                    try:
+                        async with asyncio.timeout(SETUP_REPLY_TIMEOUT_SECONDS):
+                            await previous_reply.wait()
+                    except TimeoutError:
+                        pass  # Continue setup if the scale omits this reply.
+                # Graceful reload drains an awake manual-profile weighing.
+                if (
+                    self._resolve_profile is not None
+                    and self._stop_event is not None
+                    and self._stop_event.is_set()
+                ):
+                    return
+                # Discard earlier echoes. A fresh reply can arrive inside the GATT write.
+                previous_reply = self._setup_replies.get(frame[2])
+                if previous_reply is not None:
+                    previous_reply.clear()
                 if self._resolve_profile is not None and self._early_measurement:
                     return
                 if not await self._write_frame(frame, wake_id):

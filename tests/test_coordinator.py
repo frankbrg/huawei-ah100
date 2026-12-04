@@ -229,6 +229,8 @@ async def test_disconnect_preserves_pending_durable_save_with_partial_service_ca
         writes.append(frame)
         if frame[2] == 0x24:
             emit(0x26, b"\x01")
+        elif frame[2] in (0x02, 0x08):
+            emit(frame[2])
         elif frame[2] == 0x09:
             configured.set()
 
@@ -686,6 +688,8 @@ async def test_profile_switch_finishes_old_save_ack_and_disconnect_before_reload
     async def write(_characteristic, frame, *, response):
         if frame[2] == 0x24:
             emit(0x26, b"\x01")
+        elif frame[2] in (0x02, 0x08):
+            emit(frame[2])
         elif frame[2] == 0x09:
             configured.set()
         elif frame[2] == 0x13:
@@ -1070,6 +1074,8 @@ async def test_confirmation_ble_path_requests_only_on_wake_and_routes_only_to_cl
         writes.append(frame)
         if frame[2] == 0x24:
             emit(0x26, b"\x01")
+        elif frame[2] in (0x02, 0x08):
+            emit(frame[2])
 
     client.start_notify = start_notify
     client.write_gatt_char = write

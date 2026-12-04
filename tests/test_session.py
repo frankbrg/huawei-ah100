@@ -89,6 +89,7 @@ class FakeClient:
 @pytest.fixture(autouse=True)
 def short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session, "AUTH_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(session, "SETUP_REPLY_TIMEOUT_SECONDS", 0.002)
     monkeypatch.setattr(session, "HEARTBEAT_INTERVAL_SECONDS", 0.02)
     monkeypatch.setattr(session, "HARD_SESSION_TIMEOUT_SECONDS", 0.5)
     monkeypatch.setattr(session, "SLEEP_GRACE_SECONDS", 0.01)
@@ -189,6 +190,112 @@ async def test_authenticated_profile_uses_local_clock_and_latest_weight(
     )
     assert all(response == ("write" in write_properties) for response in client.responses)
     await finish_session(client, task)
+
+
+@pytest.mark.asyncio
+async def test_setup_accepts_replies_before_gatt_write_returns(monkeypatch):
+    monkeypatch.setattr(session, "SETUP_REPLY_TIMEOUT_SECONDS", 5)
+    client = FakeClient()
+
+    def on_write(frame):
+        client.accept_auth(frame)
+        if frame[2] in (0x02, 0x08):
+            client.emit(frame[2])
+
+    client.on_write = on_write
+    task = await start_session(client, ignore_measurement)
+    await wait_until(lambda: client.count(0x09) == 1)
+    assert [frame[2] for frame in client.writes[:4]] == [0x24, 0x02, 0x08, 0x09]
+    await finish_session(client, task)
+
+
+@pytest.mark.parametrize(("missing", "following"), [(0x02, 0x08), (0x08, 0x09)])
+async def test_setup_continues_after_missing_reply_timeout(monkeypatch, missing, following):
+    timeout = 0.025
+    monkeypatch.setattr(session, "SETUP_REPLY_TIMEOUT_SECONDS", timeout)
+    client = FakeClient()
+    written_at = {}
+
+    def on_write(frame):
+        client.accept_auth(frame)
+        opcode = frame[2]
+        written_at[opcode] = asyncio.get_running_loop().time()
+        if opcode in (0x02, 0x08) and opcode != missing:
+            client.emit(opcode)
+
+    client.on_write = on_write
+    task = await start_session(client, ignore_measurement)
+    await wait_until(lambda: client.count(0x09) == 1)
+    assert written_at[following] - written_at[missing] >= timeout - 0.001
+    assert [frame[2] for frame in client.writes[:4]] == [0x24, 0x02, 0x08, 0x09]
+    await finish_session(client, task)
+
+
+async def test_sleep_and_rewake_require_new_setup_replies(monkeypatch):
+    monkeypatch.setattr(session, "SETUP_REPLY_TIMEOUT_SECONDS", 5)
+    client = FakeClient()
+    task = await start_session(client, ignore_measurement)
+    await wait_until(lambda: client.count(0x02) == 1)
+    client.emit(0x02)
+    await wait_until(lambda: client.count(0x08) == 1)
+    client.emit(0x01)
+    client.emit(0x00)
+    await wait_until(lambda: client.count(0x02) == 2)
+    assert client.count(0x09) == 0
+
+    client.emit(0x08)  # Late clock reply from the first wake.
+    await asyncio.sleep(0.01)
+    assert client.count(0x08) == 1
+    client.emit(0x02)
+    await wait_until(lambda: client.count(0x08) == 2)
+    client.emit(0x02)  # A duplicate unit reply cannot release the profile write.
+    await asyncio.sleep(0.01)
+    assert client.count(0x09) == 0
+    client.emit(0x08)
+    await wait_until(lambda: client.count(0x09) == 1)
+    await finish_session(client, task)
+
+
+@pytest.mark.parametrize("confirmation", [True, False])
+async def test_graceful_stop_during_setup_respects_profile_mode(monkeypatch, confirmation):
+    monkeypatch.setattr(session, "SETUP_REPLY_TIMEOUT_SECONDS", 5)
+    client = FakeClient()
+    stop = asyncio.Event()
+
+    async def resolve(_wake_id):
+        return session.SessionProfile(PROFILE, ignore_measurement)
+
+    task = await start_session(
+        client,
+        ignore_measurement,
+        stop_event=stop,
+        resolve_profile=resolve if confirmation else None,
+    )
+    await wait_until(lambda: client.count(0x02) == 1)
+    client.emit(0x02)
+    await wait_until(lambda: client.count(0x08) == 1)
+    stop.set()
+    client.emit(0x08)
+    if confirmation:
+        await asyncio.wait_for(task, 1)
+        assert client.count(0x09) == 0
+    else:
+        await wait_until(lambda: client.count(0x09) == 1)
+        await finish_session(client, task)
+    assert client.stopped == [session.RX_UUID]
+
+
+async def test_teardown_during_setup_ignores_late_reply(monkeypatch):
+    monkeypatch.setattr(session, "SETUP_REPLY_TIMEOUT_SECONDS", 5)
+    client = FakeClient()
+    task = await start_session(client, ignore_measurement)
+    await wait_until(lambda: client.count(0x02) == 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    client.emit(0x02)
+    assert client.count(0x08) == client.count(0x09) == 0
+    assert client.stopped == [session.RX_UUID]
 
 
 @pytest.mark.asyncio
