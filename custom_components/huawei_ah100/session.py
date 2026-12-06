@@ -19,6 +19,8 @@ HARD_SESSION_TIMEOUT_SECONDS = 300.0
 SLEEP_GRACE_SECONDS = 1.0
 WRITE_TIMEOUT_SECONDS = 10.0
 DISCONNECT_POLL_SECONDS = 0.25
+SERVICE_RESOLVE_ATTEMPTS = 6
+SERVICE_RESOLVE_DELAY_SECONDS = 0.5
 MEASUREMENT_CLOCK_TOLERANCE_SECONDS = 2.0
 
 type MeasurementCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -199,13 +201,60 @@ class _Session:
         if self._cancel_profile_callback is not None:
             self._cancel_profile_callback(wake_id, reason)
 
+    def _snapshot(self) -> tuple[Any, Any, int, int]:
+        """Look the two Huawei characteristics up in the client's current services."""
+        services = self._client.services
+        tx = services.get_characteristic(TX_UUID)
+        rx = services.get_characteristic(RX_UUID)
+        try:
+            service_count = len(list(services))
+            char_count = len(services.characteristics)
+        except TypeError, AttributeError:
+            service_count = char_count = -1
+        return tx, rx, service_count, char_count
+
+    async def _refresh_services(self) -> None:
+        """Rebuild the services snapshot taken when the link came up.
+
+        BlueZ reports ServicesResolved before it has exported every characteristic, so a
+        snapshot taken right after a fresh GATT discovery can lack FAA1/FAA2 even though the
+        scale has them. The next session then hits BlueZ's cache and works, which is why the
+        first weighing after a quiet period used to be lost. Rebuilding the snapshot a moment
+        later sees the complete tree.
+        """
+        backend = getattr(self._client, "_backend", None) or self._client
+        rebuild = getattr(backend, "_get_services", None)
+        if rebuild is None or not hasattr(backend, "services"):
+            return
+        backend.services = None
+        try:
+            await asyncio.wait_for(rebuild(dangerous_use_bleak_cache=False), WRITE_TIMEOUT_SECONDS)
+        except OSError, ValueError, TimeoutError, KeyError, AttributeError:
+            pass
+
+    async def _resolve_characteristics(self) -> tuple[Any, Any]:
+        tx = rx = None
+        service_count = char_count = -1
+        for attempt in range(SERVICE_RESOLVE_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(SERVICE_RESOLVE_DELAY_SECONDS)
+                if not self._client.is_connected:
+                    raise ConnectionError("BLE device is disconnected")
+                await self._refresh_services()
+            tx, rx, service_count, char_count = self._snapshot()
+            if tx is not None and rx is not None and tuple(tx.properties):
+                return tx, rx
+        # Static text and counts only: nothing here comes from a measurement.
+        raise RuntimeError(
+            "Huawei service is missing FAA1 or FAA2 or its properties "
+            f"(FAA1={tx is not None}, FAA2={rx is not None}, "
+            f"services={service_count}, characteristics={char_count})"
+        )
+
     async def run(self) -> None:
         if not self._client.is_connected:
             raise ConnectionError("BLE device is disconnected")
-        self._tx = self._client.services.get_characteristic(TX_UUID)
-        rx = self._client.services.get_characteristic(RX_UUID)
-        if self._tx is None or rx is None:
-            raise RuntimeError("Huawei service is missing FAA1 or FAA2")
+        self._tx, rx = await self._resolve_characteristics()
         properties = {str(value).lower() for value in self._tx.properties}
         if not {"write", "write-without-response"} & properties:
             raise RuntimeError("FAA1 does not support writes")

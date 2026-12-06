@@ -479,10 +479,14 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 elif subscribed:
                     _LOGGER.warning("Scale session ended: %s", type(err).__name__)
                 else:
+                    # These errors come from the BLE stack or from our own static messages.
                     _LOGGER.warning(
-                        "Scale session ended before notifications were subscribed: %s",
+                        "Scale session ended before notifications were subscribed: %s: %.200s",
                         type(err).__name__,
+                        err,
                     )
+                    # Reconnect at once: the scale only stays awake for a short while.
+                    delay = 1
                 _LOGGER.debug("Scale session error detail", exc_info=True)
             finally:
                 try:
