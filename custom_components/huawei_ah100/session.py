@@ -92,6 +92,7 @@ async def run_session(
     resolve_profile: Callable[[int], Awaitable[SessionProfile | None]] | None = None,
     cancel_profile: Callable[[int, str], None] | None = None,
     now_factory: Callable[[], datetime] | None = None,
+    on_subscribed: Callable[[], None] | None = None,
 ) -> None:
     """Run the BLE connection until sleep, disconnect, timeout, or stop."""
     if isinstance(user_id, bool) or not isinstance(user_id, int) or not 0 <= user_id <= 255:
@@ -114,6 +115,7 @@ async def run_session(
         resolve_profile,
         cancel_profile,
         now_factory,
+        on_subscribed,
     )
     await session.run()
 
@@ -133,7 +135,9 @@ class _Session:
         resolve_profile: Callable[[int], Awaitable[SessionProfile | None]] | None,
         cancel_profile: Callable[[int, str], None] | None,
         now_factory: Callable[[], datetime] | None,
+        on_subscribed: Callable[[], None] | None = None,
     ) -> None:
+        self._on_subscribed = on_subscribed
         self._client = client
         self._mac = mac
         self._profile = profile or {}
@@ -214,6 +218,8 @@ class _Session:
                 self._client.start_notify(rx, self._notification), WRITE_TIMEOUT_SECONDS
             )
             subscribed = True
+            if self._on_subscribed is not None:
+                self._on_subscribed()
             tasks = [
                 asyncio.create_task(self._authenticate_wakes()),
                 asyncio.create_task(self._send_heartbeats()),
@@ -377,8 +383,10 @@ class _Session:
                         if self._profile_task is None:
                             break
                         profile = await self._profile_task
-                        if profile is None or not self._active(wake_id) or self._early_measurement:
+                        if not self._active(wake_id):
                             break
+                        if profile is None or self._early_measurement:
+                            return
                         self._set_profile(profile.profile, self._current_time())
                         self._on_measurement = profile.on_measurement
                     await self._configure_profile(wake_id)

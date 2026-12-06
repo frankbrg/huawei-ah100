@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from collections.abc import Coroutine, Mapping
 from contextlib import suppress
 from copy import deepcopy
@@ -44,6 +45,14 @@ from .storage import MeasurementStore
 _LOGGER = logging.getLogger(__name__)
 SYNC_RETRY_SECONDS = 5
 SYNC_MAX_RETRY_SECONDS = 300
+# Self-healing: a scale that advertises but never yields a usable session is retried,
+# then the entry is reloaded, so nobody has to do it by hand.
+WATCHDOG_INTERVAL_SECONDS = 30
+WATCHDOG_STALL_SECONDS = 45
+FAILURES_BEFORE_RELOAD = 3
+RELOAD_COOLDOWN_SECONDS = 900
+# Survives an entry reload (the coordinator is rebuilt) so reloads cannot loop.
+_LAST_AUTO_RELOAD: dict[str, float] = {}
 
 
 class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -92,6 +101,10 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._paused = False
         self._task: asyncio.Task[None] | None = None
         self._sync_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._failures = 0
+        self._last_adv = 0.0
+        self._last_attempt = 0.0
         self._unsubscribe = None
         self._readings: dict[str, dict[str, Any]] = {}
         self._pending_sync: dict[str, dict[str, Any]] = {}
@@ -182,6 +195,9 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._task = self.hass.async_create_background_task(
             self._async_listen(), f"{DOMAIN} BLE listener", eager_start=False
         )
+        self._watchdog_task = self.hass.async_create_background_task(
+            self._async_watchdog(), f"{DOMAIN} BLE watchdog", eager_start=False
+        )
 
     def _valid_stored_measurement(self, stored: Any, *, match_user_id: bool = True) -> bool:
         if not isinstance(stored, dict):
@@ -244,6 +260,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     @callback
     def _advertisement(self, service_info: bluetooth.BluetoothServiceInfoBleak) -> None:
         if service_info.connectable and not self._paused:
+            self._last_adv = time.monotonic()
             self._wake.set()
 
     def _get_device(self):
@@ -388,8 +405,10 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         while True:
             await self._wake.wait()
             self._wake.clear()
-            if self._paused or self._active_profile_id is None:
+            if self._paused:
                 return
+            if self._active_profile_id is None:
+                continue
             device = self._get_device()
             if device is None:
                 continue
@@ -400,9 +419,19 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._session_done.clear()
             client = None
             delay = 3
+            subscribed = False
+            stage = "connect"
+            self._last_attempt = time.monotonic()
+            _LOGGER.info("Scale advertisement received, starting a session")
 
             async def save(measurement: dict[str, Any], selected_profile: str = profile_id) -> None:
                 await self._async_measurement(measurement, selected_profile)
+
+            def on_subscribed() -> None:
+                nonlocal subscribed
+                subscribed = True
+                self._failures = 0
+                _LOGGER.info("Scale session ready (notifications subscribed)")
 
             try:
                 client = await establish_connection(
@@ -414,6 +443,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     timeout=15,
                     use_services_cache=False,
                 )
+                stage = "session"
                 if not self._paused:
                     identity_options = {}
                     if self._settings.get(CONF_REQUIRE_PROFILE_CONFIRMATION, False):
@@ -433,6 +463,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         user_id=self._settings.get(CONF_USER_ID, 1),
                         now=dt_util.now(),
                         stop_event=stop_event,
+                        on_subscribed=on_subscribed,
                         **identity_options,
                     )
             except AuthenticationError:
@@ -441,15 +472,18 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "in the integration options"
                 )
                 delay = 300
-            except (
-                BleakError,
-                ConnectionError,
-                TimeoutError,
-                OSError,
-                ValueError,
-                RuntimeError,
-            ) as err:
-                _LOGGER.debug("Scale session ended: %s", type(err).__name__, exc_info=True)
+            except Exception as err:  # noqa: BLE001 - the listener must never die silently
+                if stage == "connect":
+                    # Connection errors carry no health data, so the message is safe to log.
+                    _LOGGER.warning("Scale connection failed: %s: %.160s", type(err).__name__, err)
+                elif subscribed:
+                    _LOGGER.warning("Scale session ended: %s", type(err).__name__)
+                else:
+                    _LOGGER.warning(
+                        "Scale session ended before notifications were subscribed: %s",
+                        type(err).__name__,
+                    )
+                _LOGGER.debug("Scale session error detail", exc_info=True)
             finally:
                 try:
                     if client is not None:
@@ -460,7 +494,50 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     self._session_done.set()
             if self._paused:
                 return
+            if subscribed:
+                self._failures = 0
+            elif delay != 300:
+                self._failures += 1
+                _LOGGER.warning(
+                    "Scale session did not reach the subscribed stage (consecutive failures: %d)",
+                    self._failures,
+                )
             await asyncio.sleep(delay)
+
+    async def _async_watchdog(self) -> None:
+        """Restart a dead listener, kick a stalled one, reload after repeated failures."""
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
+            if self._paused:
+                continue
+            now = time.monotonic()
+            if self._task is None or self._task.done():
+                _LOGGER.warning("Scale listener was not running, restarting it")
+                self._task = self.hass.async_create_background_task(
+                    self._async_listen(), f"{DOMAIN} BLE listener", eager_start=False
+                )
+                self._wake.set()
+                continue
+            idle = self._session_stop is None and self._session_done.is_set()
+            if (
+                idle
+                and self._last_adv
+                and now - self._last_adv < WATCHDOG_STALL_SECONDS
+                and self._last_attempt < self._last_adv - 10
+                and not self._wake.is_set()
+            ):
+                _LOGGER.warning("Scale advertised but no session started, waking the listener")
+                self._wake.set()
+            if self._failures >= FAILURES_BEFORE_RELOAD:
+                last = _LAST_AUTO_RELOAD.get(self.entry.entry_id, 0.0)
+                if now - last >= RELOAD_COOLDOWN_SECONDS:
+                    _LAST_AUTO_RELOAD[self.entry.entry_id] = now
+                    _LOGGER.warning(
+                        "Scale failed %d sessions in a row, reloading the integration",
+                        self._failures,
+                    )
+                    self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+                    self._failures = 0
 
     async def async_prepare_reload(self) -> None:
         """Pause discovery and wait for the current BLE session to stop."""
@@ -573,8 +650,10 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
-        tasks = [task for task in (self._task, self._sync_task) if task is not None]
+        tasks = [
+            task for task in (self._task, self._sync_task, self._watchdog_task) if task is not None
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._task = self._sync_task = None
+        self._task = self._sync_task = self._watchdog_task = None
