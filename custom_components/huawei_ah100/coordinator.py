@@ -21,6 +21,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -51,8 +52,21 @@ WATCHDOG_INTERVAL_SECONDS = 30
 WATCHDOG_STALL_SECONDS = 45
 FAILURES_BEFORE_RELOAD = 3
 RELOAD_COOLDOWN_SECONDS = 900
+# BlueZ 5.82 can keep a dead LE link marked Connected after the kernel answered the
+# disconnect with MGMT_STATUS_DISCONNECTED (fixed upstream in bluez 8c9977b021, 5.84).
+# Every later Connect() then returns at once on a link with no GATT objects
+# (services=0) and every weigh-in fails until the adapter is reset.
+GHOST_FAILURES_BEFORE_RESET = 2
+ADAPTER_RESET_COOLDOWN_SECONDS = 600
+ISSUE_SESSION_FAILING = "session_failing"
 # Survives an entry reload (the coordinator is rebuilt) so reloads cannot loop.
 _LAST_AUTO_RELOAD: dict[str, float] = {}
+_LAST_ADAPTER_RESET: dict[str, float] = {}
+
+
+def is_ghost_link_error(err: BaseException) -> bool:
+    """Return True for a session that got a link with no GATT objects at all."""
+    return isinstance(err, RuntimeError) and "services=0," in str(err)
 
 
 class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -103,6 +117,8 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._sync_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
         self._failures = 0
+        self._ghost_failures = 0
+        self._issue_open = False
         self._last_adv = 0.0
         self._last_attempt = 0.0
         self._unsubscribe = None
@@ -431,7 +447,11 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 nonlocal subscribed
                 subscribed = True
                 self._failures = 0
+                self._ghost_failures = 0
+                self._clear_issue()
                 _LOGGER.info("Scale session ready (notifications subscribed)")
+
+            ghost = False
 
             try:
                 client = await establish_connection(
@@ -487,6 +507,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     )
                     # Reconnect at once: the scale only stays awake for a short while.
                     delay = 1
+                    ghost = is_ghost_link_error(err)
                 _LOGGER.debug("Scale session error detail", exc_info=True)
             finally:
                 try:
@@ -500,13 +521,76 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 return
             if subscribed:
                 self._failures = 0
+                self._ghost_failures = 0
             elif delay != 300:
                 self._failures += 1
                 _LOGGER.warning(
                     "Scale session did not reach the subscribed stage (consecutive failures: %d)",
                     self._failures,
                 )
+                if self._failures >= FAILURES_BEFORE_RELOAD:
+                    self._raise_issue()
+            if not subscribed:
+                self._ghost_failures = self._ghost_failures + 1 if ghost else 0
+                if self._ghost_failures >= GHOST_FAILURES_BEFORE_RESET:
+                    await self._async_reset_stale_link()
             await asyncio.sleep(delay)
+
+    def _raise_issue(self) -> None:
+        """Tell the user a weigh-in was lost instead of failing silently."""
+        if self._issue_open:
+            return
+        self._issue_open = True
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            f"{ISSUE_SESSION_FAILING}_{self.entry.entry_id}",
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_SESSION_FAILING,
+            translation_placeholders={"failures": str(self._failures)},
+        )
+
+    def _clear_issue(self) -> None:
+        # Unconditional: an issue raised before an auto-reload outlives this coordinator.
+        self._issue_open = False
+        ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_SESSION_FAILING}_{self.entry.entry_id}")
+
+    async def _async_reset_stale_link(self) -> bool:
+        """Power-cycle the adapter holding a dead link that BlueZ still calls connected.
+
+        Disconnect() cannot clear it on BlueZ 5.82 (the kernel answers 0x0e and BlueZ
+        drops the reply), so only an adapter power cycle flushes the kernel connection
+        and BlueZ's device state. Rate limited per adapter so it can never loop.
+        """
+        service_info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if service_info is None:
+            return False
+        source = service_info.source
+        scanner = bluetooth.async_scanner_by_source(self.hass, source)
+        adapter = getattr(scanner, "adapter", None)
+        if not isinstance(adapter, str) or not adapter.startswith("hci"):
+            _LOGGER.warning("Scale link is stale but its adapter cannot be reset from here")
+            return False
+        now = time.monotonic()
+        if now - _LAST_ADAPTER_RESET.get(source, -math.inf) < ADAPTER_RESET_COOLDOWN_SECONDS:
+            return False
+        _LAST_ADAPTER_RESET[source] = now
+        self._ghost_failures = 0
+        _LOGGER.warning(
+            "BlueZ keeps a dead scale link marked connected (no GATT services); "
+            "resetting Bluetooth adapter %s",
+            adapter,
+        )
+        try:
+            from habluetooth.util import async_reset_adapter  # noqa: PLC0415
+
+            result = await asyncio.wait_for(async_reset_adapter(adapter, source, False), 60)
+        except Exception as err:  # noqa: BLE001 - a failed reset must not kill the listener
+            _LOGGER.warning("Bluetooth adapter reset failed: %s", type(err).__name__)
+            return False
+        return bool(result)
 
     async def _async_watchdog(self) -> None:
         """Restart a dead listener, kick a stalled one, reload after repeated failures."""

@@ -1140,7 +1140,7 @@ async def test_confirmation_ble_path_requests_only_on_wake_and_routes_only_to_cl
             await confirmed.async_stop()
 
 
-async def run_listener_once(coordinator, *, establish, run=None):
+async def run_listener_once(coordinator, *, establish, run=None, ticks=20):
     coordinator._active_profile_id = "alice"
     device = Mock()
     real_sleep = asyncio.sleep
@@ -1152,7 +1152,7 @@ async def run_listener_once(coordinator, *, establish, run=None):
     ):
         coordinator._wake.set()
         task = asyncio.create_task(coordinator._async_listen())
-        for _ in range(20):
+        for _ in range(ticks):
             await real_sleep(0)
         coordinator._paused = True
         coordinator._wake.set()
@@ -1279,3 +1279,146 @@ async def test_watchdog_reloads_after_repeated_failures_once_per_cooldown(coordi
     module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
     coordinator._task.cancel()
     await asyncio.gather(coordinator._task, return_exceptions=True)
+
+
+async def run_listener_wakes(coordinator, wakes, **kwargs):
+    """One listener pass per scale advertisement, like a scale that stays awake."""
+    for _ in range(wakes):
+        coordinator._paused = False
+        await run_listener_once(coordinator, **kwargs)
+
+
+GHOST_ERROR = RuntimeError(
+    "Huawei service is missing FAA1 or FAA2 or its properties "
+    "(FAA1=False, FAA2=False, services=0, characteristics=0)"
+)
+
+
+def test_ghost_link_error_matches_only_an_empty_gatt_tree():
+    from custom_components.huawei_ah100.coordinator import is_ghost_link_error
+
+    assert is_ghost_link_error(GHOST_ERROR)
+    partial = RuntimeError(
+        "Huawei service is missing FAA1 or FAA2 or its properties "
+        "(FAA1=False, FAA2=False, services=3, characteristics=9)"
+    )
+    assert not is_ghost_link_error(partial)
+    assert not is_ghost_link_error(ConnectionError("services=0, characteristics=0"))
+
+
+async def test_stale_link_is_reset_after_repeated_empty_gatt_sessions(coordinator):
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run(*_args, **_kwargs):
+        raise GHOST_ERROR
+
+    with patch.object(coordinator, "_async_reset_stale_link", AsyncMock()) as reset:
+        await run_listener_once(coordinator, establish=establish, run=run)
+        reset.assert_not_awaited()  # the first empty session only disconnects
+        await run_listener_wakes(coordinator, 1, establish=establish, run=run)
+    reset.assert_awaited_once()
+    client.disconnect.assert_awaited()
+
+
+async def test_ordinary_failures_never_reset_the_adapter(coordinator):
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run(*_args, **_kwargs):
+        raise RuntimeError("FAA1 does not support writes")
+
+    with patch.object(coordinator, "_async_reset_stale_link", AsyncMock()) as reset:
+        await run_listener_wakes(coordinator, 4, establish=establish, run=run)
+    reset.assert_not_awaited()
+    assert coordinator._ghost_failures == 0
+
+
+async def test_adapter_reset_targets_the_scale_adapter_once_per_cooldown(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    module._LAST_ADAPTER_RESET.clear()
+    info = SimpleNamespace(source="E4:5F:01:72:8F:BF")
+    scanner = SimpleNamespace(adapter="hci0")
+    reset = AsyncMock(return_value=True)
+    with (
+        patch.object(module.bluetooth, "async_last_service_info", return_value=info),
+        patch.object(module.bluetooth, "async_scanner_by_source", return_value=scanner),
+        patch("habluetooth.util.async_reset_adapter", reset),
+    ):
+        assert await coordinator._async_reset_stale_link() is True
+        assert await coordinator._async_reset_stale_link() is False  # cooldown holds
+    reset.assert_awaited_once_with("hci0", "E4:5F:01:72:8F:BF", False)
+    module._LAST_ADAPTER_RESET.clear()
+
+
+async def test_adapter_reset_skips_remote_proxies(coordinator, caplog):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    module._LAST_ADAPTER_RESET.clear()
+    info = SimpleNamespace(source="AA:AA:AA:AA:AA:AA")
+    reset = AsyncMock()
+    with (
+        patch.object(module.bluetooth, "async_last_service_info", return_value=info),
+        patch.object(module.bluetooth, "async_scanner_by_source", return_value=SimpleNamespace()),
+        patch("habluetooth.util.async_reset_adapter", reset),
+    ):
+        assert await coordinator._async_reset_stale_link() is False
+    reset.assert_not_awaited()
+    assert "cannot be reset" in caplog.text
+
+
+async def test_adapter_reset_failure_is_contained(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    module._LAST_ADAPTER_RESET.clear()
+    info = SimpleNamespace(source="E4:5F:01:72:8F:BF")
+    with (
+        patch.object(module.bluetooth, "async_last_service_info", return_value=info),
+        patch.object(
+            module.bluetooth,
+            "async_scanner_by_source",
+            return_value=SimpleNamespace(adapter="hci0"),
+        ),
+        patch("habluetooth.util.async_reset_adapter", AsyncMock(side_effect=OSError("mgmt"))),
+    ):
+        assert await coordinator._async_reset_stale_link() is False
+    module._LAST_ADAPTER_RESET.clear()
+
+
+async def test_lost_weigh_in_raises_a_repair_issue_cleared_by_next_good_session(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    failing = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return failing
+
+    async def run_fail(*_args, **_kwargs):
+        raise RuntimeError("FAA1 does not support writes")
+
+    with (
+        patch.object(module.ir, "async_create_issue") as create,
+        patch.object(module.ir, "async_delete_issue") as delete,
+    ):
+        await run_listener_wakes(
+            coordinator, module.FAILURES_BEFORE_RELOAD - 1, establish=establish, run=run_fail
+        )
+        create.assert_not_called()
+        await run_listener_wakes(coordinator, 2, establish=establish, run=run_fail)
+        assert coordinator._failures >= module.FAILURES_BEFORE_RELOAD
+        create.assert_called_once()
+        assert create.call_args.kwargs["translation_key"] == module.ISSUE_SESSION_FAILING
+        issue_id = create.call_args.args[2]
+        assert issue_id.endswith(coordinator.entry.entry_id)
+
+        async def run_ok(*_args, on_subscribed=None, **_kwargs):
+            on_subscribed()
+
+        await run_listener_wakes(coordinator, 1, establish=establish, run=run_ok)
+        assert coordinator._failures == 0
+        delete.assert_called_with(coordinator.hass, module.DOMAIN, issue_id)
