@@ -42,7 +42,7 @@ The initial weight is only a hint used when synchronizing a profile to the scale
 
 Initial setup asks Home Assistant's Bluetooth stack to actively scan for nearby, connectable CH100 scales and offers a chooser when it finds one. After setup, Home Assistant's Bluetooth discovery detects the scale waking up. Bluetooth proxies have not been verified. The integration does not require MQTT, Docker, a companion service, or a cloud account.
 
-This is an independent community project and is not affiliated with Huawei. The integration version is **0.3.0**. The request to add the repository to the HACS default catalog is [open and awaiting maintainer review](https://github.com/hacs/default/pull/12666); until it is accepted, add it as a custom repository using the button above.
+This is an independent community project and is not affiliated with Huawei. The integration version is **0.3.3**. The request to add the repository to the HACS default catalog is [open and awaiting maintainer review](https://github.com/hacs/default/pull/12666); until it is accepted, add it as a custom repository using the button above.
 
 ## Installation
 
@@ -117,6 +117,7 @@ The **SparkyFitness sync** sensor reports `disabled`, `pending`, `synced`, or `e
 - **Sensors are unavailable:** select the correct **Active profile**, then perform a barefoot weighing and stand still until the scale finishes. The sensors need a real reading before they have values.
 - **Authentication is rejected:** if this adapter has not been authorized by the scale, enable **Allow pairing or binding** in the integration's connection options, then wake the scale again. Binding can change the existing association; enable it only when needed.
 - **A phone is connected or Home Assistant cannot connect:** close Huawei Health and disconnect other phones or clients from the scale, then verify the selected or entered MAC address.
+- **It works once, then every weigh-in fails with `services=0`:** BlueZ 5.82 (Raspberry Pi OS / Debian trixie) can keep a dead link to the scale marked *Connected*. Every later connection then returns at once with no GATT services, and `bluetoothd` logs `Failed to disconnect device: Disconnected (0x0e)`. The integration detects it after two empty sessions and power-cycles the local adapter (at most once per 10 minutes). The real fix is BlueZ 5.84 or the two-line backport in [`tools/bluez`](tools/bluez/README.md). When three sessions in a row fail, a **Repairs** notice says a weigh-in was lost; it clears at the next working session.
 - **SparkyFitness sync stays pending or reports an error:** check server reachability, the profile's URL, and that its API key belongs to the right account and has `health_data_write` permission. Confirm that account and Home Assistant use the same timezone.
 
 ## Privacy and data handling

@@ -42,7 +42,7 @@ Le poids initial sert uniquement d’indication lors de la synchronisation d’u
 
 La configuration initiale demande au Bluetooth de Home Assistant de rechercher activement les balances CH100 connectables à proximité et affiche un choix lorsqu’il en trouve une. Après configuration, la détection Bluetooth de Home Assistant repère le réveil de la balance. Les proxies Bluetooth n’ont pas été vérifiés. L’intégration n’a besoin ni de MQTT, ni de Docker, ni d’un service compagnon, ni d’un compte cloud.
 
-Ce projet communautaire indépendant n’est pas affilié à Huawei. La version de l’intégration est **0.3.0**. La demande d’ajout au catalogue HACS par défaut est [ouverte et en attente de l’examen des mainteneurs](https://github.com/hacs/default/pull/12666) ; en attendant son acceptation, ajoutez le dépôt comme dépôt personnalisé avec le bouton ci-dessus.
+Ce projet communautaire indépendant n’est pas affilié à Huawei. La version de l’intégration est **0.3.3**. La demande d’ajout au catalogue HACS par défaut est [ouverte et en attente de l’examen des mainteneurs](https://github.com/hacs/default/pull/12666) ; en attendant son acceptation, ajoutez le dépôt comme dépôt personnalisé avec le bouton ci-dessus.
 
 ## Installation
 
@@ -117,6 +117,7 @@ Le capteur **Synchronisation SparkyFitness** indique « désactivée », « en a
 - **Les capteurs sont indisponibles :** choisissez le bon **Profil actif**, puis effectuez une pesée pieds nus et restez immobile jusqu’à la fin. Les capteurs ont besoin d’une mesure réelle pour recevoir leurs valeurs.
 - **L’authentification est refusée :** si cet adaptateur n’a pas été autorisé par la balance, activez **Autoriser l’association** dans les options de connexion de l’intégration, puis réveillez à nouveau la balance. L’association peut modifier celle déjà enregistrée ; n’activez cette option qu’en cas de besoin.
 - **Un téléphone est connecté ou Home Assistant ne parvient pas à se connecter :** fermez Huawei Health, déconnectez les autres téléphones ou clients de la balance, puis vérifiez l’adresse MAC sélectionnée ou saisie.
+- **Ça marche une fois, puis toutes les pesées échouent avec `services=0` :** BlueZ 5.82 (Raspberry Pi OS / Debian trixie) peut garder un lien mort vers la balance marqué *Connecté*. Toutes les connexions suivantes reviennent alors aussitôt sans service GATT, et `bluetoothd` journalise `Failed to disconnect device: Disconnected (0x0e)`. L’intégration le détecte après deux sessions vides et redémarre l’adaptateur local (au plus une fois toutes les 10 minutes). Le vrai correctif est BlueZ 5.84 ou le rétroportage de deux lignes dans [`tools/bluez`](../tools/bluez/README.md). Après trois sessions ratées d’affilée, un avis **Réparations** signale qu’une pesée a été perdue ; il disparaît à la prochaine session réussie.
 - **La synchronisation SparkyFitness reste en attente ou affiche une erreur :** vérifiez l’accès au serveur, l’URL du profil et que sa clé API appartient au bon compte et possède la permission `health_data_write`. Vérifiez aussi que le compte et Home Assistant utilisent le même fuseau horaire.
 
 ## Confidentialité et traitement des données

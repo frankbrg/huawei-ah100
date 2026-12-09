@@ -273,5 +273,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "session_failing": {
+      "title": "Huawei AH100: a weigh-in was lost",
+      "description": "The scale woke up but {failures} Bluetooth sessions in a row never reached the measurement stage, so the weigh-in was not recorded. The integration retries, reloads itself and resets a stale Bluetooth link on its own; this notice clears at the next working session. If it stays, check the Home Assistant log for 'Scale session' lines."
+    }
   }
 }

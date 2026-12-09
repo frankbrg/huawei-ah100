@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import time
 from collections.abc import Coroutine, Mapping
 from contextlib import suppress
 from copy import deepcopy
@@ -20,6 +21,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -44,6 +46,27 @@ from .storage import MeasurementStore
 _LOGGER = logging.getLogger(__name__)
 SYNC_RETRY_SECONDS = 5
 SYNC_MAX_RETRY_SECONDS = 300
+# Self-healing: a scale that advertises but never yields a usable session is retried,
+# then the entry is reloaded, so nobody has to do it by hand.
+WATCHDOG_INTERVAL_SECONDS = 30
+WATCHDOG_STALL_SECONDS = 45
+FAILURES_BEFORE_RELOAD = 3
+RELOAD_COOLDOWN_SECONDS = 900
+# BlueZ 5.82 can keep a dead LE link marked Connected after the kernel answered the
+# disconnect with MGMT_STATUS_DISCONNECTED (fixed upstream in bluez 8c9977b021, 5.84).
+# Every later Connect() then returns at once on a link with no GATT objects
+# (services=0) and every weigh-in fails until the adapter is reset.
+GHOST_FAILURES_BEFORE_RESET = 2
+ADAPTER_RESET_COOLDOWN_SECONDS = 600
+ISSUE_SESSION_FAILING = "session_failing"
+# Survives an entry reload (the coordinator is rebuilt) so reloads cannot loop.
+_LAST_AUTO_RELOAD: dict[str, float] = {}
+_LAST_ADAPTER_RESET: dict[str, float] = {}
+
+
+def is_ghost_link_error(err: BaseException) -> bool:
+    """Return True for a session that got a link with no GATT objects at all."""
+    return isinstance(err, RuntimeError) and "services=0," in str(err)
 
 
 class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -92,6 +115,12 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._paused = False
         self._task: asyncio.Task[None] | None = None
         self._sync_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._failures = 0
+        self._ghost_failures = 0
+        self._issue_open = False
+        self._last_adv = 0.0
+        self._last_attempt = 0.0
         self._unsubscribe = None
         self._readings: dict[str, dict[str, Any]] = {}
         self._pending_sync: dict[str, dict[str, Any]] = {}
@@ -182,6 +211,9 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._task = self.hass.async_create_background_task(
             self._async_listen(), f"{DOMAIN} BLE listener", eager_start=False
         )
+        self._watchdog_task = self.hass.async_create_background_task(
+            self._async_watchdog(), f"{DOMAIN} BLE watchdog", eager_start=False
+        )
 
     def _valid_stored_measurement(self, stored: Any, *, match_user_id: bool = True) -> bool:
         if not isinstance(stored, dict):
@@ -244,6 +276,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
     @callback
     def _advertisement(self, service_info: bluetooth.BluetoothServiceInfoBleak) -> None:
         if service_info.connectable and not self._paused:
+            self._last_adv = time.monotonic()
             self._wake.set()
 
     def _get_device(self):
@@ -388,8 +421,10 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         while True:
             await self._wake.wait()
             self._wake.clear()
-            if self._paused or self._active_profile_id is None:
+            if self._paused:
                 return
+            if self._active_profile_id is None:
+                continue
             device = self._get_device()
             if device is None:
                 continue
@@ -400,9 +435,23 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._session_done.clear()
             client = None
             delay = 3
+            subscribed = False
+            stage = "connect"
+            self._last_attempt = time.monotonic()
+            _LOGGER.info("Scale advertisement received, starting a session")
 
             async def save(measurement: dict[str, Any], selected_profile: str = profile_id) -> None:
                 await self._async_measurement(measurement, selected_profile)
+
+            def on_subscribed() -> None:
+                nonlocal subscribed
+                subscribed = True
+                self._failures = 0
+                self._ghost_failures = 0
+                self._clear_issue()
+                _LOGGER.info("Scale session ready (notifications subscribed)")
+
+            ghost = False
 
             try:
                 client = await establish_connection(
@@ -414,6 +463,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     timeout=15,
                     use_services_cache=False,
                 )
+                stage = "session"
                 if not self._paused:
                     identity_options = {}
                     if self._settings.get(CONF_REQUIRE_PROFILE_CONFIRMATION, False):
@@ -433,6 +483,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         user_id=self._settings.get(CONF_USER_ID, 1),
                         now=dt_util.now(),
                         stop_event=stop_event,
+                        on_subscribed=on_subscribed,
                         **identity_options,
                     )
             except AuthenticationError:
@@ -441,15 +492,24 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     "in the integration options"
                 )
                 delay = 300
-            except (
-                BleakError,
-                ConnectionError,
-                TimeoutError,
-                OSError,
-                ValueError,
-                RuntimeError,
-            ) as err:
-                _LOGGER.debug("Scale session ended: %s", type(err).__name__, exc_info=True)
+            except Exception as err:  # noqa: BLE001 - the listener must never die silently
+                if stage == "connect":
+                    # Connection errors carry no health data, so the message is safe to log.
+                    _LOGGER.warning("Scale connection failed: %s: %.160s", type(err).__name__, err)
+                elif subscribed:
+                    _LOGGER.warning("Scale session ended: %s", type(err).__name__)
+                else:
+                    # These errors come from the BLE stack or from our own static messages.
+                    _LOGGER.warning(
+                        "Scale session ended before notifications were subscribed: %s: %.200s",
+                        type(err).__name__,
+                        err,
+                    )
+                    # Reconnect at once: the scale only stays awake for a short while.
+                    delay = 1
+                    ghost = is_ghost_link_error(err)
+                    # Before subscription no measurement exists, so the traceback is safe.
+                    _LOGGER.debug("Scale session error detail", exc_info=True)
             finally:
                 try:
                     if client is not None:
@@ -460,7 +520,113 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     self._session_done.set()
             if self._paused:
                 return
+            if subscribed:
+                self._failures = 0
+                self._ghost_failures = 0
+            elif delay != 300:
+                self._failures += 1
+                _LOGGER.warning(
+                    "Scale session did not reach the subscribed stage (consecutive failures: %d)",
+                    self._failures,
+                )
+                if self._failures >= FAILURES_BEFORE_RELOAD:
+                    self._raise_issue()
+            if not subscribed:
+                self._ghost_failures = self._ghost_failures + 1 if ghost else 0
+                if self._ghost_failures >= GHOST_FAILURES_BEFORE_RESET:
+                    await self._async_reset_stale_link()
             await asyncio.sleep(delay)
+
+    def _raise_issue(self) -> None:
+        """Tell the user a weigh-in was lost instead of failing silently."""
+        if self._issue_open:
+            return
+        self._issue_open = True
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            f"{ISSUE_SESSION_FAILING}_{self.entry.entry_id}",
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=ISSUE_SESSION_FAILING,
+            translation_placeholders={"failures": str(self._failures)},
+        )
+
+    def _clear_issue(self) -> None:
+        # Unconditional: an issue raised before an auto-reload outlives this coordinator.
+        self._issue_open = False
+        ir.async_delete_issue(self.hass, DOMAIN, f"{ISSUE_SESSION_FAILING}_{self.entry.entry_id}")
+
+    async def _async_reset_stale_link(self) -> bool:
+        """Power-cycle the adapter holding a dead link that BlueZ still calls connected.
+
+        Disconnect() cannot clear it on BlueZ 5.82 (the kernel answers 0x0e and BlueZ
+        drops the reply), so only an adapter power cycle flushes the kernel connection
+        and BlueZ's device state. Rate limited per adapter so it can never loop.
+        """
+        service_info = bluetooth.async_last_service_info(self.hass, self.address, connectable=True)
+        if service_info is None:
+            return False
+        source = service_info.source
+        scanner = bluetooth.async_scanner_by_source(self.hass, source)
+        adapter = getattr(scanner, "adapter", None)
+        if not isinstance(adapter, str) or not adapter.startswith("hci"):
+            _LOGGER.warning("Scale link is stale but its adapter cannot be reset from here")
+            return False
+        now = time.monotonic()
+        if now - _LAST_ADAPTER_RESET.get(source, -math.inf) < ADAPTER_RESET_COOLDOWN_SECONDS:
+            return False
+        _LAST_ADAPTER_RESET[source] = now
+        self._ghost_failures = 0
+        _LOGGER.warning(
+            "BlueZ keeps a dead scale link marked connected (no GATT services); "
+            "resetting Bluetooth adapter %s",
+            adapter,
+        )
+        try:
+            from habluetooth.util import async_reset_adapter  # noqa: PLC0415
+
+            result = await asyncio.wait_for(async_reset_adapter(adapter, source, False), 60)
+        except Exception as err:  # noqa: BLE001 - a failed reset must not kill the listener
+            _LOGGER.warning("Bluetooth adapter reset failed: %s", type(err).__name__)
+            return False
+        return bool(result)
+
+    async def _async_watchdog(self) -> None:
+        """Restart a dead listener, kick a stalled one, reload after repeated failures."""
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL_SECONDS)
+            if self._paused:
+                continue
+            now = time.monotonic()
+            if self._task is None or self._task.done():
+                _LOGGER.warning("Scale listener was not running, restarting it")
+                self._task = self.hass.async_create_background_task(
+                    self._async_listen(), f"{DOMAIN} BLE listener", eager_start=False
+                )
+                self._wake.set()
+                continue
+            idle = self._session_stop is None and self._session_done.is_set()
+            if (
+                idle
+                and self._last_adv
+                and now - self._last_adv < WATCHDOG_STALL_SECONDS
+                and self._last_attempt < self._last_adv - 10
+                and not self._wake.is_set()
+            ):
+                _LOGGER.warning("Scale advertised but no session started, waking the listener")
+                self._wake.set()
+            if self._failures >= FAILURES_BEFORE_RELOAD:
+                last = _LAST_AUTO_RELOAD.get(self.entry.entry_id, -math.inf)
+                if now - last >= RELOAD_COOLDOWN_SECONDS:
+                    _LAST_AUTO_RELOAD[self.entry.entry_id] = now
+                    _LOGGER.warning(
+                        "Scale failed %d sessions in a row, reloading the integration",
+                        self._failures,
+                    )
+                    self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+                    self._failures = 0
 
     async def async_prepare_reload(self) -> None:
         """Pause discovery and wait for the current BLE session to stop."""
@@ -573,8 +739,10 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
-        tasks = [task for task in (self._task, self._sync_task) if task is not None]
+        tasks = [
+            task for task in (self._task, self._sync_task, self._watchdog_task) if task is not None
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._task = self._sync_task = None
+        self._task = self._sync_task = self._watchdog_task = None

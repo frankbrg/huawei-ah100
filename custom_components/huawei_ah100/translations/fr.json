@@ -273,5 +273,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "session_failing": {
+      "title": "Huawei AH100 : une pesée a été perdue",
+      "description": "La balance s'est réveillée, mais {failures} sessions Bluetooth d'affilée n'ont pas atteint la mesure : la pesée n'a pas été enregistrée. L'intégration réessaie, se recharge et réinitialise seule un lien Bluetooth bloqué ; cet avis disparaît à la prochaine session réussie. S'il reste, regardez les lignes « Scale session » du journal de Home Assistant."
+    }
   }
 }

@@ -86,6 +86,40 @@ class FakeClient:
         return sum(frame[2] == opcode for frame in self.writes)
 
 
+class LateServices:
+    """A snapshot taken before BlueZ exported FAA1/FAA2, completed by the next rebuild."""
+
+    def __init__(self) -> None:
+        self.complete = Services(("write",))
+        self.current: Services | None = None
+
+    def get_characteristic(self, uuid: str) -> Characteristic | None:
+        return self.current.get_characteristic(uuid) if self.current else None
+
+
+class LateBackend:
+    def __init__(self, client: FakeClient, rebuilds_needed: int) -> None:
+        self.client = client
+        self.services = client.services.current
+        self.rebuilds = 0
+        self.rebuilds_needed = rebuilds_needed
+
+    async def _get_services(self, dangerous_use_bleak_cache: bool = False) -> None:
+        assert dangerous_use_bleak_cache is False
+        self.rebuilds += 1
+        if self.rebuilds >= self.rebuilds_needed:
+            self.client.services.current = self.client.services.complete
+        self.services = self.client.services.current
+
+
+def late_client(rebuilds_needed: int) -> tuple[FakeClient, LateBackend]:
+    client = FakeClient()
+    client.services = LateServices()
+    backend = LateBackend(client, rebuilds_needed)
+    client._backend = backend
+    return client, backend
+
+
 @pytest.fixture(autouse=True)
 def short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session, "AUTH_TIMEOUT_SECONDS", 0.02)
@@ -94,6 +128,7 @@ def short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session, "SLEEP_GRACE_SECONDS", 0.01)
     monkeypatch.setattr(session, "WRITE_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(session, "DISCONNECT_POLL_SECONDS", 0.001)
+    monkeypatch.setattr(session, "SERVICE_RESOLVE_DELAY_SECONDS", 0.001)
 
 
 async def wait_until(predicate: Callable[[], bool]) -> None:
@@ -916,3 +951,84 @@ async def test_confirmation_rejects_ambiguous_dst_clock_or_measurement_wall_time
     assert saved == []
     assert client.count(0x13) == 0
     await finish_session(client, task)
+
+
+@pytest.mark.asyncio
+async def test_services_snapshot_missing_the_huawei_characteristics_is_rebuilt() -> None:
+    """First session after a quiet period: BlueZ exports the characteristics late."""
+    client, backend = late_client(rebuilds_needed=2)
+    task = await start_session(client, ignore_measurement)
+    await wait_until(lambda: client.count(0x24) == 1)
+    assert backend.rebuilds == 2
+    await finish_session(client, task)
+
+
+@pytest.mark.asyncio
+async def test_services_that_never_resolve_fail_with_a_readable_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, backend = late_client(rebuilds_needed=10**6)
+    monkeypatch.setattr(session, "SERVICE_RESOLVE_ATTEMPTS", 3)
+    with pytest.raises(RuntimeError, match=r"missing FAA1 or FAA2.*FAA1=False, FAA2=False"):
+        await session.run_session(client, ADDRESS, PROFILE.copy(), ignore_measurement, now=NOW)
+    assert backend.rebuilds == 2
+    assert client.writes == []
+
+
+@pytest.mark.asyncio
+async def test_rebuild_stops_when_the_link_drops(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _backend = late_client(rebuilds_needed=10**6)
+    monkeypatch.setattr(session, "SERVICE_RESOLVE_DELAY_SECONDS", 0.02)
+
+    async def drop() -> None:
+        await asyncio.sleep(0.01)
+        client.is_connected = False
+
+    asyncio.create_task(drop())
+    with pytest.raises(ConnectionError):
+        await session.run_session(client, ADDRESS, PROFILE.copy(), ignore_measurement, now=NOW)
+
+
+class FailingBackend:
+    def __init__(self, client: FakeClient) -> None:
+        self.client = client
+        self.services = client.services.current
+        self.rebuilds = 0
+
+    async def _get_services(self, dangerous_use_bleak_cache: bool = False) -> None:
+        self.rebuilds += 1
+        raise session_bleak_error()
+
+
+def session_bleak_error() -> Exception:
+    from bleak.exc import BleakError
+
+    return BleakError("org.bluez.Error.Failed")
+
+
+@pytest.mark.asyncio
+async def test_failed_rebuild_keeps_the_previous_snapshot_and_fails_readably(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient()
+    client.services = LateServices()
+    backend = FailingBackend(client)
+    client._backend = backend
+    monkeypatch.setattr(session, "SERVICE_RESOLVE_ATTEMPTS", 3)
+    with pytest.raises(RuntimeError, match=r"missing FAA1 or FAA2"):
+        await session.run_session(client, ADDRESS, PROFILE.copy(), ignore_measurement, now=NOW)
+    assert backend.rebuilds == 2
+    assert backend.services is client.services.current
+
+
+@pytest.mark.asyncio
+async def test_unreadable_services_count_as_an_empty_tree() -> None:
+    client = FakeClient()
+
+    class Broken:
+        def get_characteristic(self, uuid: str) -> None:
+            raise session_bleak_error()
+
+    client.services = Broken()
+    with pytest.raises(RuntimeError, match=r"services=0, characteristics=0"):
+        await session.run_session(client, ADDRESS, PROFILE.copy(), ignore_measurement, now=NOW)

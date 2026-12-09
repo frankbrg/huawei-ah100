@@ -1138,3 +1138,340 @@ async def test_confirmation_ble_path_requests_only_on_wake_and_routes_only_to_cl
             assert all(event.data["profile_id"] == "bob" for event in events)
         finally:
             await confirmed.async_stop()
+
+
+async def run_listener_once(coordinator, *, establish, run=None, ticks=20):
+    coordinator._active_profile_id = "alice"
+    device = Mock()
+    real_sleep = asyncio.sleep
+    with (
+        patch.object(coordinator, "_get_device", return_value=device),
+        patch("custom_components.huawei_ah100.coordinator.establish_connection", establish),
+        patch("custom_components.huawei_ah100.coordinator.run_session", run or AsyncMock()),
+        patch("custom_components.huawei_ah100.coordinator.asyncio.sleep", AsyncMock()),
+    ):
+        coordinator._wake.set()
+        task = asyncio.create_task(coordinator._async_listen())
+        for _ in range(ticks):
+            await real_sleep(0)
+        coordinator._paused = True
+        coordinator._wake.set()
+        await asyncio.wait_for(task, 1)
+
+
+async def test_unexpected_connect_error_is_logged_and_never_kills_listener(coordinator, caplog):
+    attempts = 0
+
+    async def establish(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        # Not a BLE/OS error: used to escape the listener and silently end all weigh-ins.
+        raise EOFError("dbus gone")
+
+    caplog.set_level("INFO")
+    await run_listener_once(coordinator, establish=establish)
+    assert attempts >= 1
+    assert "Scale connection failed: EOFError" in caplog.text
+    assert coordinator._failures >= 1
+
+
+async def test_session_that_never_subscribes_counts_as_failure_and_logs_stage(coordinator, caplog):
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run(*_args, **_kwargs):
+        raise RuntimeError("Huawei service is missing FAA1 or FAA2")
+
+    caplog.set_level("INFO")
+    await run_listener_once(coordinator, establish=establish, run=run)
+    assert "before notifications were subscribed: RuntimeError" in caplog.text
+    assert coordinator._failures >= 1
+    client.disconnect.assert_awaited()
+
+
+async def test_subscribed_session_resets_failure_counter(coordinator):
+    coordinator._failures = 2
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run(*_args, on_subscribed=None, **_kwargs):
+        on_subscribed()
+
+    await run_listener_once(coordinator, establish=establish, run=run)
+    assert coordinator._failures == 0
+
+
+async def test_listener_waits_instead_of_exiting_without_active_profile(coordinator):
+    coordinator._active_profile_id = None
+    coordinator._wake.set()
+    task = asyncio.create_task(coordinator._async_listen())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def watchdog_tick(coordinator):
+    sleeps = 0
+
+    async def fake_sleep(_seconds):
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > 1:
+            raise asyncio.CancelledError
+
+    with patch("custom_components.huawei_ah100.coordinator.asyncio.sleep", fake_sleep):
+        await asyncio.gather(coordinator._async_watchdog(), return_exceptions=True)
+
+
+async def test_watchdog_restarts_a_dead_listener(coordinator, caplog):
+    async def dead():
+        return None
+
+    coordinator._task = asyncio.create_task(dead())
+    await asyncio.sleep(0)
+    caplog.set_level("INFO")
+    with patch.object(coordinator, "_async_listen", new=AsyncMock()) as listen:
+        await watchdog_tick(coordinator)
+        await asyncio.sleep(0)
+    assert "listener was not running" in caplog.text
+    assert coordinator._wake.is_set()
+    listen.assert_called()
+
+
+async def test_watchdog_wakes_idle_listener_when_scale_advertised_without_a_session(coordinator):
+    import time
+
+    async def idle():
+        await asyncio.Event().wait()
+
+    coordinator._task = asyncio.create_task(idle())
+    coordinator._last_adv = time.monotonic()
+    coordinator._last_attempt = coordinator._last_adv - 60
+    await watchdog_tick(coordinator)
+    assert coordinator._wake.is_set()
+    coordinator._task.cancel()
+    await asyncio.gather(coordinator._task, return_exceptions=True)
+
+
+async def test_watchdog_reloads_after_repeated_failures_once_per_cooldown(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    async def idle():
+        await asyncio.Event().wait()
+
+    coordinator._task = asyncio.create_task(idle())
+    coordinator._failures = module.FAILURES_BEFORE_RELOAD
+    module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
+    entries = Mock()
+    coordinator.hass.config_entries = entries
+    await watchdog_tick(coordinator)
+    entries.async_schedule_reload.assert_called_once_with(coordinator.entry.entry_id)
+    assert coordinator._failures == 0
+    coordinator._failures = module.FAILURES_BEFORE_RELOAD
+    await watchdog_tick(coordinator)
+    entries.async_schedule_reload.assert_called_once()  # cooldown holds
+    module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
+    coordinator._task.cancel()
+    await asyncio.gather(coordinator._task, return_exceptions=True)
+
+
+async def run_listener_wakes(coordinator, wakes, **kwargs):
+    """One listener pass per scale advertisement, like a scale that stays awake."""
+    for _ in range(wakes):
+        coordinator._paused = False
+        await run_listener_once(coordinator, **kwargs)
+
+
+GHOST_ERROR = RuntimeError(
+    "Huawei service is missing FAA1 or FAA2 or its properties "
+    "(FAA1=False, FAA2=False, services=0, characteristics=0)"
+)
+
+
+def test_ghost_link_error_matches_only_an_empty_gatt_tree():
+    from custom_components.huawei_ah100.coordinator import is_ghost_link_error
+
+    assert is_ghost_link_error(GHOST_ERROR)
+    partial = RuntimeError(
+        "Huawei service is missing FAA1 or FAA2 or its properties "
+        "(FAA1=False, FAA2=False, services=3, characteristics=9)"
+    )
+    assert not is_ghost_link_error(partial)
+    assert not is_ghost_link_error(ConnectionError("services=0, characteristics=0"))
+
+
+async def test_stale_link_is_reset_after_repeated_empty_gatt_sessions(coordinator):
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run(*_args, **_kwargs):
+        raise GHOST_ERROR
+
+    with patch.object(coordinator, "_async_reset_stale_link", AsyncMock()) as reset:
+        await run_listener_once(coordinator, establish=establish, run=run)
+        reset.assert_not_awaited()  # the first empty session only disconnects
+        await run_listener_wakes(coordinator, 1, establish=establish, run=run)
+    reset.assert_awaited_once()
+    client.disconnect.assert_awaited()
+
+
+async def test_ordinary_failures_never_reset_the_adapter(coordinator):
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run(*_args, **_kwargs):
+        raise RuntimeError("FAA1 does not support writes")
+
+    with patch.object(coordinator, "_async_reset_stale_link", AsyncMock()) as reset:
+        await run_listener_wakes(coordinator, 4, establish=establish, run=run)
+    reset.assert_not_awaited()
+    assert coordinator._ghost_failures == 0
+
+
+async def test_adapter_reset_targets_the_scale_adapter_once_per_cooldown(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    module._LAST_ADAPTER_RESET.clear()
+    info = SimpleNamespace(source="E4:5F:01:72:8F:BF")
+    scanner = SimpleNamespace(adapter="hci0")
+    reset = AsyncMock(return_value=True)
+    with (
+        patch.object(module.bluetooth, "async_last_service_info", return_value=info),
+        patch.object(module.bluetooth, "async_scanner_by_source", return_value=scanner),
+        patch("habluetooth.util.async_reset_adapter", reset),
+    ):
+        assert await coordinator._async_reset_stale_link() is True
+        assert await coordinator._async_reset_stale_link() is False  # cooldown holds
+    reset.assert_awaited_once_with("hci0", "E4:5F:01:72:8F:BF", False)
+    module._LAST_ADAPTER_RESET.clear()
+
+
+async def test_adapter_reset_skips_remote_proxies(coordinator, caplog):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    module._LAST_ADAPTER_RESET.clear()
+    info = SimpleNamespace(source="AA:AA:AA:AA:AA:AA")
+    reset = AsyncMock()
+    with (
+        patch.object(module.bluetooth, "async_last_service_info", return_value=info),
+        patch.object(module.bluetooth, "async_scanner_by_source", return_value=SimpleNamespace()),
+        patch("habluetooth.util.async_reset_adapter", reset),
+    ):
+        assert await coordinator._async_reset_stale_link() is False
+    reset.assert_not_awaited()
+    assert "cannot be reset" in caplog.text
+
+
+async def test_adapter_reset_failure_is_contained(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    module._LAST_ADAPTER_RESET.clear()
+    info = SimpleNamespace(source="E4:5F:01:72:8F:BF")
+    with (
+        patch.object(module.bluetooth, "async_last_service_info", return_value=info),
+        patch.object(
+            module.bluetooth,
+            "async_scanner_by_source",
+            return_value=SimpleNamespace(adapter="hci0"),
+        ),
+        patch("habluetooth.util.async_reset_adapter", AsyncMock(side_effect=OSError("mgmt"))),
+    ):
+        assert await coordinator._async_reset_stale_link() is False
+    module._LAST_ADAPTER_RESET.clear()
+
+
+async def test_lost_weigh_in_raises_a_repair_issue_cleared_by_next_good_session(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    failing = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return failing
+
+    async def run_fail(*_args, **_kwargs):
+        raise RuntimeError("FAA1 does not support writes")
+
+    with (
+        patch.object(module.ir, "async_create_issue") as create,
+        patch.object(module.ir, "async_delete_issue") as delete,
+    ):
+        await run_listener_wakes(
+            coordinator, module.FAILURES_BEFORE_RELOAD - 1, establish=establish, run=run_fail
+        )
+        create.assert_not_called()
+        await run_listener_wakes(coordinator, 2, establish=establish, run=run_fail)
+        assert coordinator._failures >= module.FAILURES_BEFORE_RELOAD
+        create.assert_called_once()
+        assert create.call_args.kwargs["translation_key"] == module.ISSUE_SESSION_FAILING
+        issue_id = create.call_args.args[2]
+        assert issue_id.endswith(coordinator.entry.entry_id)
+
+        async def run_ok(*_args, on_subscribed=None, **_kwargs):
+            on_subscribed()
+
+        await run_listener_wakes(coordinator, 1, establish=establish, run=run_ok)
+        assert coordinator._failures == 0
+        delete.assert_called_with(coordinator.hass, module.DOMAIN, issue_id)
+
+
+async def test_rebuilt_coordinator_clears_an_issue_left_by_the_previous_one(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run_ok(*_args, on_subscribed=None, **_kwargs):
+        on_subscribed()
+
+    assert coordinator._issue_open is False  # fresh coordinator after an auto-reload
+    with patch.object(module.ir, "async_delete_issue") as delete:
+        await run_listener_once(coordinator, establish=establish, run=run_ok)
+    delete.assert_called_once_with(
+        coordinator.hass,
+        module.DOMAIN,
+        f"{module.ISSUE_SESSION_FAILING}_{coordinator.entry.entry_id}",
+    )
+
+
+async def test_removing_the_entry_drops_the_lost_weigh_in_notice():
+    from custom_components import huawei_ah100 as integration
+
+    hass = Mock()
+    entry = Mock(entry_id="entry-x")
+    integration._LAST_AUTO_RELOAD["entry-x"] = 1.0
+    with patch.object(integration.ir, "async_delete_issue") as delete:
+        await integration.async_remove_entry(hass, entry)
+    delete.assert_called_once_with(hass, "huawei_ah100", "session_failing_entry-x")
+    assert "entry-x" not in integration._LAST_AUTO_RELOAD
+
+
+async def test_first_auto_reload_is_not_blocked_on_a_freshly_booted_host(coordinator):
+    """time.monotonic() starts near zero after boot: no reload has happened yet."""
+    from custom_components.huawei_ah100 import coordinator as module
+
+    async def idle():
+        await asyncio.Event().wait()
+
+    coordinator._task = asyncio.create_task(idle())
+    coordinator._failures = module.FAILURES_BEFORE_RELOAD
+    module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
+    entries = Mock()
+    coordinator.hass.config_entries = entries
+    with patch.object(module.time, "monotonic", return_value=5.0):
+        await watchdog_tick(coordinator)
+    entries.async_schedule_reload.assert_called_once_with(coordinator.entry.entry_id)
+    module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
+    coordinator._task.cancel()
+    await asyncio.gather(coordinator._task, return_exceptions=True)
