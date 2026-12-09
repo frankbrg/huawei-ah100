@@ -618,7 +618,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 _LOGGER.warning("Scale advertised but no session started, waking the listener")
                 self._wake.set()
             if self._failures >= FAILURES_BEFORE_RELOAD:
-                last = _LAST_AUTO_RELOAD.get(self.entry.entry_id, 0.0)
+                last = _LAST_AUTO_RELOAD.get(self.entry.entry_id, -math.inf)
                 if now - last >= RELOAD_COOLDOWN_SECONDS:
                     _LAST_AUTO_RELOAD[self.entry.entry_id] = now
                     _LOGGER.warning(

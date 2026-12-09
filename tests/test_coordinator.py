@@ -1455,3 +1455,23 @@ async def test_removing_the_entry_drops_the_lost_weigh_in_notice():
         await integration.async_remove_entry(hass, entry)
     delete.assert_called_once_with(hass, "huawei_ah100", "session_failing_entry-x")
     assert "entry-x" not in integration._LAST_AUTO_RELOAD
+
+
+async def test_first_auto_reload_is_not_blocked_on_a_freshly_booted_host(coordinator):
+    """time.monotonic() starts near zero after boot: no reload has happened yet."""
+    from custom_components.huawei_ah100 import coordinator as module
+
+    async def idle():
+        await asyncio.Event().wait()
+
+    coordinator._task = asyncio.create_task(idle())
+    coordinator._failures = module.FAILURES_BEFORE_RELOAD
+    module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
+    entries = Mock()
+    coordinator.hass.config_entries = entries
+    with patch.object(module.time, "monotonic", return_value=5.0):
+        await watchdog_tick(coordinator)
+    entries.async_schedule_reload.assert_called_once_with(coordinator.entry.entry_id)
+    module._LAST_AUTO_RELOAD.pop(coordinator.entry.entry_id, None)
+    coordinator._task.cancel()
+    await asyncio.gather(coordinator._task, return_exceptions=True)
