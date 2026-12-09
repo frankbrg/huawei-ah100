@@ -25,7 +25,7 @@ The second header byte is a protocol length field; the third is the opcode. Payl
 
 ## Session flow
 
-1. The scale wakes with notification opcode `0x00`.
+1. The scale wakes with notification opcode `0x00`. A healthy scale sends it within about 0.3 s of the FAA2 subscription. When the subscription reaches the scale before its own connection-parameter update, the scale can drop it and stay silent until the link times out. While the link is up and no wake has arrived, the integration re-arms the FAA2 subscription and sends one heartbeat `0x20` every 1.5 s, at most three times. A failed attempt is logged and the next one retries; the subscription is restored before the integration gives up.
 2. The integration sends authentication command `0x24` for the configured user ID and waits for status opcode `0x26`.
 3. Pairing command `0x25` is sent only when the user explicitly enables it in the shared connection settings and normal authentication is rejected. It is not part of the default authentication path.
 4. After authentication, the integration configures kilograms, synchronizes the clock, and sends the configured user profile. A user-change notification (`0x20`) can trigger a profile refresh.

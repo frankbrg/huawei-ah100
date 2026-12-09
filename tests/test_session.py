@@ -47,10 +47,12 @@ class FakeClient:
         self.on_write: Callable[[bytes], None] = self.accept_auth
         self.active_writes = 0
         self.max_active_writes = 0
+        self.starts = 0
 
     async def start_notify(self, characteristic: Characteristic, callback: Any) -> None:
         assert characteristic.uuid == session.RX_UUID
         self.callback = callback
+        self.starts += 1
         self.subscribed.set()
 
     async def stop_notify(self, characteristic: Characteristic) -> None:
@@ -1032,3 +1034,154 @@ async def test_unreadable_services_count_as_an_empty_tree() -> None:
     client.services = Broken()
     with pytest.raises(RuntimeError, match=r"services=0, characteristics=0"):
         await session.run_session(client, ADDRESS, PROFILE.copy(), ignore_measurement, now=NOW)
+
+
+# A silent scale: on 2026-12-09 12:12 the CCCD reached the AH100 before its own
+# connection-parameter update and it never sent the wake frame (HCI capture, metadata only).
+
+
+@pytest.mark.asyncio
+async def test_silent_scale_gets_rearmed_and_heartbeat_until_it_wakes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.02)
+    client = FakeClient()
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=2)
+    await wait_until(lambda: client.starts == 2 and client.count(0x20) == 1)
+    assert client.stopped == [session.RX_UUID]
+    client.emit(0x00)
+    await wait_until(lambda: client.count(0x09) == 1)
+    assert client.count(0x24) == 1
+    await asyncio.sleep(0.1)
+    assert client.starts == 2  # no more nudges once awake
+    client.emit(0x01)
+    await asyncio.wait_for(task, 1)
+    assert client.stopped == [session.RX_UUID, session.RX_UUID]
+
+
+@pytest.mark.asyncio
+async def test_wake_nudges_are_bounded_and_idle_timeout_still_ends_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
+    client = FakeClient()
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=0.2)
+    await asyncio.wait_for(task, 1)
+    assert client.starts == 1 + session.WAKE_NUDGE_ATTEMPTS
+    assert client.count(0x20) == session.WAKE_NUDGE_ATTEMPTS
+    assert len(client.writes) == session.WAKE_NUDGE_ATTEMPTS
+
+
+@pytest.mark.asyncio
+async def test_a_scale_that_wakes_on_time_is_never_nudged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.02)
+    client = FakeClient()
+    task = await start_session(client, ignore_measurement)
+    await wait_until(lambda: client.count(0x09) == 1)
+    await asyncio.sleep(0.08)
+    assert client.starts == 1
+    await finish_session(client, task)
+
+
+@pytest.mark.asyncio
+async def test_failed_rearm_retries_and_never_crashes_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
+    client = FakeClient()
+    original_start = client.start_notify
+    failures = 0
+
+    async def flaky_start(characteristic: Characteristic, callback: Any) -> None:
+        nonlocal failures
+        if client.starts == 1 and failures == 0:
+            failures += 1
+            raise session_bleak_error()
+        await original_start(characteristic, callback)
+
+    client.start_notify = flaky_start  # type: ignore[method-assign]
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=0.3)
+    await asyncio.wait_for(task, 1)
+    assert failures == 1
+    # attempt 1 fails after stop_notify; attempts 2 and 3 re-subscribe and heartbeat
+    assert client.starts == 1 + session.WAKE_NUDGE_ATTEMPTS - 1
+    assert client.count(0x20) == session.WAKE_NUDGE_ATTEMPTS - 1
+
+
+@pytest.mark.asyncio
+async def test_last_failed_rearm_restores_the_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
+    monkeypatch.setattr(session, "WAKE_NUDGE_ATTEMPTS", 1)
+    client = FakeClient()
+    original_start = client.start_notify
+    calls = 0
+
+    async def flaky_start(characteristic: Characteristic, callback: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise session_bleak_error()
+        await original_start(characteristic, callback)
+
+    client.start_notify = flaky_start  # type: ignore[method-assign]
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
+    await wait_until(lambda: calls == 3)
+    assert client.starts == 2
+    client.emit(0x00)
+    await wait_until(lambda: client.count(0x09) == 1)
+    client.emit(0x01)
+    await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_link_ends_the_session_without_any_nudge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.02)
+    client = FakeClient()
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
+    client.is_connected = False
+    await asyncio.wait_for(task, 1)
+    assert client.starts == 1
+    assert not client.writes
+
+
+@pytest.mark.asyncio
+async def test_wake_during_a_rearm_waits_for_the_new_subscription_before_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
+    client = FakeClient()
+    release = asyncio.Event()
+    original_start = client.start_notify
+    order: list[str] = []
+
+    async def slow_start(characteristic: Characteristic, callback: Any) -> None:
+        if client.starts == 1:
+            order.append("rearm_start")
+            client.emit(0x00)  # the old subscription still delivers the wake
+            await release.wait()
+        await original_start(characteristic, callback)
+        order.append("subscribed")
+
+    original_write = client.write_gatt_char
+
+    async def tracking_write(
+        characteristic: Characteristic, data: bytes, *, response: bool
+    ) -> None:
+        order.append(f"write_{data[2]:02x}")
+        await original_write(characteristic, data, response=response)
+
+    client.start_notify = slow_start  # type: ignore[method-assign]
+    client.write_gatt_char = tracking_write  # type: ignore[method-assign]
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
+    await wait_until(lambda: "rearm_start" in order)
+    await asyncio.sleep(0.03)
+    assert client.count(0x24) == 0  # auth waits for the re-arm
+    release.set()
+    await wait_until(lambda: client.count(0x09) == 1)
+    assert order.index("subscribed", 1) < order.index("write_24")
+    await asyncio.sleep(0.05)
+    assert client.starts == 2  # woke mid-nudge: no further re-arm
+    client.emit(0x01)
+    await asyncio.wait_for(task, 1)

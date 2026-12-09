@@ -42,7 +42,7 @@ The initial weight is only a hint used when synchronizing a profile to the scale
 
 Initial setup asks Home Assistant's Bluetooth stack to actively scan for nearby, connectable CH100 scales and offers a chooser when it finds one. After setup, Home Assistant's Bluetooth discovery detects the scale waking up. Bluetooth proxies have not been verified. The integration does not require MQTT, Docker, a companion service, or a cloud account.
 
-This is an independent community project and is not affiliated with Huawei. The integration version is **0.3.3**. The request to add the repository to the HACS default catalog is [open and awaiting maintainer review](https://github.com/hacs/default/pull/12666); until it is accepted, add it as a custom repository using the button above.
+This is an independent community project and is not affiliated with Huawei. The integration version is **0.3.4**. The request to add the repository to the HACS default catalog is [open and awaiting maintainer review](https://github.com/hacs/default/pull/12666); until it is accepted, add it as a custom repository using the button above.
 
 ## Installation
 
