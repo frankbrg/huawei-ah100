@@ -508,7 +508,8 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                     # Reconnect at once: the scale only stays awake for a short while.
                     delay = 1
                     ghost = is_ghost_link_error(err)
-                _LOGGER.debug("Scale session error detail", exc_info=True)
+                    # Before subscription no measurement exists, so the traceback is safe.
+                    _LOGGER.debug("Scale session error detail", exc_info=True)
             finally:
                 try:
                     if client is not None:

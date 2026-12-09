@@ -8,6 +8,7 @@ from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 
 from .const import (
     CONF_ACTIVE_PROFILE,
@@ -19,7 +20,7 @@ from .const import (
     PROFILE_KEYS,
     SUBENTRY_PROFILE,
 )
-from .coordinator import HuaweiScaleCoordinator
+from .coordinator import _LAST_AUTO_RELOAD, ISSUE_SESSION_FAILING, HuaweiScaleCoordinator
 from .services import async_setup_services
 
 PLATFORMS = [Platform.SELECT, Platform.SENSOR]
@@ -93,6 +94,12 @@ async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None
     """Reload the integration after profile options change."""
     await entry.runtime_data.async_prepare_reload()
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Drop the lost-weigh-in notice, which deliberately survives unloads and reloads."""
+    ir.async_delete_issue(hass, DOMAIN, f"{ISSUE_SESSION_FAILING}_{entry.entry_id}")
+    _LAST_AUTO_RELOAD.pop(entry.entry_id, None)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: HuaweiScaleConfigEntry) -> bool:

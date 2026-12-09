@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build the Raspberry Pi OS bluez package with upstream fix 8c9977b021
 # (adapter: treat MGMT_STATUS_DISCONNECTED as "already disconnected").
-# Runs on the Pi as root. Leaves the .debs in $OUT; installs nothing system-wide
-# except the build dependencies, which are purged at the end.
+# Runs on the Pi as root. Leaves the .debs in $OUT; the build dependencies it
+# installs are purged at the end (diff of the installed package list).
 set -euo pipefail
 BASE_VER="${BASE_VER:-5.82-1.1+rpt2}"
 NEW_VER="${BASE_VER}+ah1"
@@ -20,6 +20,8 @@ cleanup() {
   apt-get update -qq || true
 }
 trap cleanup EXIT
+
+dpkg-query -W -f='${Package}\n' | sort > "$WORK/pkgs.before"
 
 cat > "$SRC_LIST" <<'EOF'
 Types: deb-src
@@ -51,6 +53,12 @@ grep -n "status == MGMT_STATUS_DISCONNECTED" src/adapter.c
 DEB_BUILD_OPTIONS="nocheck parallel=3" dpkg-buildpackage -b -uc -us -j3 2>&1 | tail -n 30
 cp ../*.deb "$OUT/"
 ls -la "$OUT"
-# purge build deps (apt marks them via the builddeps: meta package)
-apt-get purge -y -qq "builddeps:bluez" || true
+# purge exactly the packages this build installed
+dpkg-query -W -f='${Package}\n' | sort > "$WORK/pkgs.after"
+ADDED=$(comm -13 "$WORK/pkgs.before" "$WORK/pkgs.after" | tr '\n' ' ')
+if [ -n "$ADDED" ]; then
+  # shellcheck disable=SC2086
+  apt-get purge -y -qq $ADDED
+fi
+apt-get autoremove -y -qq
 echo BUILD_OK

@@ -1422,3 +1422,36 @@ async def test_lost_weigh_in_raises_a_repair_issue_cleared_by_next_good_session(
         await run_listener_wakes(coordinator, 1, establish=establish, run=run_ok)
         assert coordinator._failures == 0
         delete.assert_called_with(coordinator.hass, module.DOMAIN, issue_id)
+
+
+async def test_rebuilt_coordinator_clears_an_issue_left_by_the_previous_one(coordinator):
+    from custom_components.huawei_ah100 import coordinator as module
+
+    client = Mock(disconnect=AsyncMock())
+
+    async def establish(*_args, **_kwargs):
+        return client
+
+    async def run_ok(*_args, on_subscribed=None, **_kwargs):
+        on_subscribed()
+
+    assert coordinator._issue_open is False  # fresh coordinator after an auto-reload
+    with patch.object(module.ir, "async_delete_issue") as delete:
+        await run_listener_once(coordinator, establish=establish, run=run_ok)
+    delete.assert_called_once_with(
+        coordinator.hass,
+        module.DOMAIN,
+        f"{module.ISSUE_SESSION_FAILING}_{coordinator.entry.entry_id}",
+    )
+
+
+async def test_removing_the_entry_drops_the_lost_weigh_in_notice():
+    from custom_components import huawei_ah100 as integration
+
+    hass = Mock()
+    entry = Mock(entry_id="entry-x")
+    integration._LAST_AUTO_RELOAD["entry-x"] = 1.0
+    with patch.object(integration.ir, "async_delete_issue") as delete:
+        await integration.async_remove_entry(hass, entry)
+    delete.assert_called_once_with(hass, "huawei_ah100", "session_failing_entry-x")
+    assert "entry-x" not in integration._LAST_AUTO_RELOAD

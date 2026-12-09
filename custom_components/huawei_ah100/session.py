@@ -203,9 +203,12 @@ class _Session:
 
     def _snapshot(self) -> tuple[Any, Any, int, int]:
         """Look the two Huawei characteristics up in the client's current services."""
-        services = self._client.services
-        tx = services.get_characteristic(TX_UUID)
-        rx = services.get_characteristic(RX_UUID)
+        try:
+            services = self._client.services
+            tx = services.get_characteristic(TX_UUID)
+            rx = services.get_characteristic(RX_UUID)
+        except Exception:  # noqa: BLE001 - no usable snapshot counts as an empty tree
+            return None, None, 0, 0
         try:
             service_count = len(list(services))
             char_count = len(services.characteristics)
@@ -226,11 +229,15 @@ class _Session:
         rebuild = getattr(backend, "_get_services", None)
         if rebuild is None or not hasattr(backend, "services"):
             return
+        previous = backend.services
         backend.services = None
         try:
             await asyncio.wait_for(rebuild(dangerous_use_bleak_cache=False), WRITE_TIMEOUT_SECONDS)
-        except OSError, ValueError, TimeoutError, KeyError, AttributeError:
-            pass
+        except Exception:  # noqa: BLE001 - keep the previous snapshot on any failure
+            backend.services = previous
+            return
+        if backend.services is None:
+            backend.services = previous
 
     async def _resolve_characteristics(self) -> tuple[Any, Any]:
         tx = rx = None
