@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from . import protocol
+
+_LOGGER = logging.getLogger(__name__)
 
 TX_UUID = "0000faa1-0000-1000-8000-00805f9b34fb"
 RX_UUID = "0000faa2-0000-1000-8000-00805f9b34fb"
@@ -22,6 +25,12 @@ DISCONNECT_POLL_SECONDS = 0.25
 SERVICE_RESOLVE_ATTEMPTS = 6
 SERVICE_RESOLVE_DELAY_SECONDS = 0.5
 MEASUREMENT_CLOCK_TOLERANCE_SECONDS = 2.0
+# The AH100 can drop a FAA2 subscription written before its own connection-parameter
+# update and then never send the wake frame (HCI capture of 2026-12-09 12:12: CCCD at
+# +0.29 s, scale update at +0.44 s, no frame until the link died). A healthy scale wakes
+# within 0.3 s of the subscription, so re-arm it and send a heartbeat if it stays silent.
+WAKE_NUDGE_SECONDS = 1.5
+WAKE_NUDGE_ATTEMPTS = 3
 
 type MeasurementCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -181,6 +190,7 @@ class _Session:
         self._profile_task: asyncio.Task[SessionProfile | None] | None = None
         self._profile_tasks: set[asyncio.Task[SessionProfile | None]] = set()
         self._early_measurement = False
+        self._nudges = 0
 
     def _set_profile(self, profile: dict[str, Any], now: datetime) -> None:
         self._profile = dict(profile)
@@ -268,6 +278,7 @@ class _Session:
         self._write_response = "write" in properties
         started_at = asyncio.get_running_loop().time()
         tasks: list[asyncio.Task[None]] = []
+        nudger: asyncio.Task[None] | None = None
         subscribed = False
         try:
             await asyncio.wait_for(
@@ -276,6 +287,7 @@ class _Session:
             subscribed = True
             if self._on_subscribed is not None:
                 self._on_subscribed()
+            nudger = asyncio.create_task(self._nudge_until_awake(rx))
             tasks = [
                 asyncio.create_task(self._authenticate_wakes()),
                 asyncio.create_task(self._send_heartbeats()),
@@ -289,6 +301,8 @@ class _Session:
         finally:
             self._closed = True
             self._cancel_profile(self._wake_id, "session_ended")
+            if nudger is not None:
+                tasks.append(nudger)
             for task in tasks:
                 task.cancel()
             for task in self._profile_tasks:
@@ -324,6 +338,8 @@ class _Session:
             self._configured_event.clear()
             self._user_changed.clear()
             self._wake_event.set()
+            if self._nudges and self._wake_id == 1:
+                _LOGGER.info("Scale woke after %d notification re-arm(s)", self._nudges)
             if self._resolve_profile is not None:
                 self._profile_task = asyncio.create_task(self._resolve_profile(self._wake_id))
                 self._profile_tasks.add(self._profile_task)
@@ -530,6 +546,43 @@ class _Session:
             finally:
                 self._pending_measurements -= 1
                 self._measurements.task_done()
+
+    async def _nudge_until_awake(self, rx: Any) -> None:
+        """Re-arm FAA2 and send a heartbeat while a connected scale stays silent."""
+        for attempt in range(1, WAKE_NUDGE_ATTEMPTS + 1):
+            await asyncio.sleep(WAKE_NUDGE_SECONDS)
+            if self._wake_id or self._closed or not self._client.is_connected:
+                return
+            self._nudges = attempt
+            _LOGGER.info(
+                "Scale silent after subscribing; re-arming notifications (%d/%d)",
+                attempt,
+                WAKE_NUDGE_ATTEMPTS,
+            )
+            try:
+                try:
+                    await asyncio.wait_for(self._client.stop_notify(rx), WRITE_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001 - BlueZ may already consider it stopped
+                    pass
+                await asyncio.wait_for(
+                    self._client.start_notify(rx, self._notification), WRITE_TIMEOUT_SECONDS
+                )
+                if self._wake_id or self._closed or not self._client.is_connected:
+                    return
+                async with self._write_lock:
+                    await asyncio.wait_for(
+                        self._client.write_gatt_char(
+                            self._tx,
+                            protocol.plain_command(0x20, b"", self._mac),
+                            response=self._write_response,
+                        ),
+                        WRITE_TIMEOUT_SECONDS,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - a nudge must never end the session
+                _LOGGER.info("Re-arming scale notifications failed: %s: %.200s", type(err).__name__, err)
+                return
 
     async def _send_heartbeats(self) -> None:
         while True:

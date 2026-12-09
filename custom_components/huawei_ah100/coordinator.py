@@ -495,7 +495,7 @@ class HuaweiScaleCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             except Exception as err:  # noqa: BLE001 - the listener must never die silently
                 if stage == "connect":
                     # Connection errors carry no health data, so the message is safe to log.
-                    _LOGGER.warning("Scale connection failed: %s: %.160s", type(err).__name__, err)
+                    _LOGGER.warning("Scale connection failed: %s: %.400s", type(err).__name__, err)
                 elif subscribed:
                     _LOGGER.warning("Scale session ended: %s", type(err).__name__)
                 else:
