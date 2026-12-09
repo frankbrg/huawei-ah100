@@ -1134,7 +1134,9 @@ async def test_last_failed_rearm_restores_the_subscription(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_a_dropped_link_ends_the_session_without_any_nudge(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_dropped_link_ends_the_session_without_any_nudge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.02)
     client = FakeClient()
     task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
