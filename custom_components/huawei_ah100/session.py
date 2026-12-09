@@ -548,29 +548,37 @@ class _Session:
                 self._measurements.task_done()
 
     async def _nudge_until_awake(self, rx: Any) -> None:
-        """Re-arm FAA2 and send a heartbeat while a connected scale stays silent."""
+        """Re-arm FAA2 and send a heartbeat while a connected scale stays silent.
+
+        The whole re-arm holds the write lock, so authentication and profile writes
+        triggered by a wake that lands mid-nudge wait for the new subscription.
+        """
         armed = True
         for attempt in range(1, WAKE_NUDGE_ATTEMPTS + 1):
             await asyncio.sleep(WAKE_NUDGE_SECONDS)
             if self._nudge_done():
                 break
-            _LOGGER.info(
-                "Scale silent after subscribing; re-arming notifications (%d/%d)",
-                attempt,
-                WAKE_NUDGE_ATTEMPTS,
-            )
             try:
-                if armed:
-                    armed = False
-                    try:
-                        await asyncio.wait_for(self._client.stop_notify(rx), WRITE_TIMEOUT_SECONDS)
-                    except Exception:  # noqa: BLE001 - BlueZ may already consider it stopped
-                        pass
-                await asyncio.wait_for(
-                    self._client.start_notify(rx, self._notification), WRITE_TIMEOUT_SECONDS
-                )
-                armed = True
                 async with self._write_lock:
+                    if self._nudge_done():
+                        break
+                    _LOGGER.info(
+                        "Scale silent after subscribing; re-arming notifications (%d/%d)",
+                        attempt,
+                        WAKE_NUDGE_ATTEMPTS,
+                    )
+                    if armed:
+                        armed = False
+                        try:
+                            await asyncio.wait_for(
+                                self._client.stop_notify(rx), WRITE_TIMEOUT_SECONDS
+                            )
+                        except Exception:  # noqa: BLE001 - BlueZ may already consider it stopped
+                            pass
+                    await asyncio.wait_for(
+                        self._client.start_notify(rx, self._notification), WRITE_TIMEOUT_SECONDS
+                    )
+                    armed = True
                     if self._nudge_done():
                         break
                     await asyncio.wait_for(
@@ -581,7 +589,7 @@ class _Session:
                         ),
                         WRITE_TIMEOUT_SECONDS,
                     )
-                self._nudges += 1
+                    self._nudges += 1
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - a nudge must never end the session
@@ -591,9 +599,10 @@ class _Session:
         if not armed and not self._closed and self._client.is_connected:
             # Never leave the session unsubscribed after a failed re-arm.
             try:
-                await asyncio.wait_for(
-                    self._client.start_notify(rx, self._notification), WRITE_TIMEOUT_SECONDS
-                )
+                async with self._write_lock:
+                    await asyncio.wait_for(
+                        self._client.start_notify(rx, self._notification), WRITE_TIMEOUT_SECONDS
+                    )
             except Exception as err:  # noqa: BLE001
                 _LOGGER.info(
                     "Restoring scale notifications failed: %s: %.200s", type(err).__name__, err

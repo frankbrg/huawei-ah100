@@ -1144,3 +1144,44 @@ async def test_a_dropped_link_ends_the_session_without_any_nudge(
     await asyncio.wait_for(task, 1)
     assert client.starts == 1
     assert not client.writes
+
+
+@pytest.mark.asyncio
+async def test_wake_during_a_rearm_waits_for_the_new_subscription_before_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
+    client = FakeClient()
+    release = asyncio.Event()
+    original_start = client.start_notify
+    order: list[str] = []
+
+    async def slow_start(characteristic: Characteristic, callback: Any) -> None:
+        if client.starts == 1:
+            order.append("rearm_start")
+            client.emit(0x00)  # the old subscription still delivers the wake
+            await release.wait()
+        await original_start(characteristic, callback)
+        order.append("subscribed")
+
+    original_write = client.write_gatt_char
+
+    async def tracking_write(
+        characteristic: Characteristic, data: bytes, *, response: bool
+    ) -> None:
+        order.append(f"write_{data[2]:02x}")
+        await original_write(characteristic, data, response=response)
+
+    client.start_notify = slow_start  # type: ignore[method-assign]
+    client.write_gatt_char = tracking_write  # type: ignore[method-assign]
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
+    await wait_until(lambda: "rearm_start" in order)
+    await asyncio.sleep(0.03)
+    assert client.count(0x24) == 0  # auth waits for the re-arm
+    release.set()
+    await wait_until(lambda: client.count(0x09) == 1)
+    assert order.index("subscribed", 1) < order.index("write_24")
+    await asyncio.sleep(0.05)
+    assert client.starts == 2  # woke mid-nudge: no further re-arm
+    client.emit(0x01)
+    await asyncio.wait_for(task, 1)
