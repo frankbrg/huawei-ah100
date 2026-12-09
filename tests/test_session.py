@@ -1036,7 +1036,6 @@ async def test_unreadable_services_count_as_an_empty_tree() -> None:
         await session.run_session(client, ADDRESS, PROFILE.copy(), ignore_measurement, now=NOW)
 
 
-
 # A silent scale: on 2026-12-09 12:12 the CCCD reached the AH100 before its own
 # connection-parameter update and it never sent the wake frame (HCI capture, metadata only).
 
@@ -1053,7 +1052,7 @@ async def test_silent_scale_gets_rearmed_and_heartbeat_until_it_wakes(
     client.emit(0x00)
     await wait_until(lambda: client.count(0x09) == 1)
     assert client.count(0x24) == 1
-    await asyncio.sleep(0.06)
+    await asyncio.sleep(0.1)
     assert client.starts == 2  # no more nudges once awake
     client.emit(0x01)
     await asyncio.wait_for(task, 1)
@@ -1085,28 +1084,57 @@ async def test_a_scale_that_wakes_on_time_is_never_nudged(monkeypatch: pytest.Mo
 
 
 @pytest.mark.asyncio
-async def test_failed_rearm_stops_nudging_without_crashing_the_session(
+async def test_failed_rearm_retries_and_never_crashes_the_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
     client = FakeClient()
     original_start = client.start_notify
+    failures = 0
 
     async def flaky_start(characteristic: Characteristic, callback: Any) -> None:
-        if client.starts >= 1:
-            client.starts += 1
+        nonlocal failures
+        if client.starts == 1 and failures == 0:
+            failures += 1
             raise session_bleak_error()
         await original_start(characteristic, callback)
 
     client.start_notify = flaky_start  # type: ignore[method-assign]
-    task = await start_session(client, ignore_measurement, wake=False, session_timeout=0.15)
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=0.3)
     await asyncio.wait_for(task, 1)
-    assert client.starts == 2
-    assert client.count(0x20) == 0
+    assert failures == 1
+    # attempt 1 fails after stop_notify; attempts 2 and 3 re-subscribe and heartbeat
+    assert client.starts == 1 + session.WAKE_NUDGE_ATTEMPTS - 1
+    assert client.count(0x20) == session.WAKE_NUDGE_ATTEMPTS - 1
 
 
 @pytest.mark.asyncio
-async def test_nudging_stops_when_the_link_drops(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_last_failed_rearm_restores_the_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.01)
+    monkeypatch.setattr(session, "WAKE_NUDGE_ATTEMPTS", 1)
+    client = FakeClient()
+    original_start = client.start_notify
+    calls = 0
+
+    async def flaky_start(characteristic: Characteristic, callback: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise session_bleak_error()
+        await original_start(characteristic, callback)
+
+    client.start_notify = flaky_start  # type: ignore[method-assign]
+    task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
+    await wait_until(lambda: calls == 3)
+    assert client.starts == 2
+    client.emit(0x00)
+    await wait_until(lambda: client.count(0x09) == 1)
+    client.emit(0x01)
+    await asyncio.wait_for(task, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_link_ends_the_session_without_any_nudge(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session, "WAKE_NUDGE_SECONDS", 0.02)
     client = FakeClient()
     task = await start_session(client, ignore_measurement, wake=False, session_timeout=1)
