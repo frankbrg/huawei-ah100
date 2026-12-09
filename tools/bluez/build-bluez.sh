@@ -21,7 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-dpkg-query -W -f='${Package}\n' | sort > "$WORK/pkgs.before"
+dpkg-query -W -f='${binary:Package}\n' | sort > "$WORK/pkgs.before"
 
 cat > "$SRC_LIST" <<'EOF'
 Types: deb-src
@@ -54,11 +54,10 @@ DEB_BUILD_OPTIONS="nocheck parallel=3" dpkg-buildpackage -b -uc -us -j3 2>&1 | t
 cp ../*.deb "$OUT/"
 ls -la "$OUT"
 # purge exactly the packages this build installed
-dpkg-query -W -f='${Package}\n' | sort > "$WORK/pkgs.after"
+dpkg-query -W -f='${binary:Package}\n' | sort > "$WORK/pkgs.after"
 ADDED=$(comm -13 "$WORK/pkgs.before" "$WORK/pkgs.after" | tr '\n' ' ')
 if [ -n "$ADDED" ]; then
   # shellcheck disable=SC2086
   apt-get purge -y -qq $ADDED
 fi
-apt-get autoremove -y -qq
 echo BUILD_OK
